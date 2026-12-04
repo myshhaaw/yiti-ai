@@ -50,7 +50,10 @@ try {
     assert.match(String(url), /:streamGenerateContent\?alt=sse$/);
     assert.equal(new Headers(init.headers).get("x-goog-api-key"), "test-only-no-network-key");
     await new Promise((resolve) => setTimeout(resolve, 7_200));
-    return streamedResponse("A student below 70% receives an X grade [1].");
+    const prompt = JSON.parse(init.body).contents.at(-1).parts[0].text;
+    const id=prompt.match(/\[(q[1-5]_[1-8])\] Source:/)?.[1];
+    assert.ok(id, 'mock needs an independently admitted quotation');
+    return streamedResponse(JSON.stringify({ quotation_ids:[id], unsupported:false }));
   };
   let start = Date.now();
   let response = await ask("What is the attendance requirement?");
@@ -61,7 +64,8 @@ try {
   assert.ok(Date.now() - start > 7_000, "slow mock should exceed the old 7-second timeout");
   assert.equal(events[0].event, "start");
   assert.equal(events.at(-1).event, "done");
-  assert.ok(events.some((item) => item.event === "delta" && item.data.text.includes("X grade")));
+  assert.equal(events.at(-1).data.answer_mode, "gemini");
+  assert.ok(events.some((item) => item.event === "delta" && item.data.text.includes("[1]")));
   assert.ok(events[0].data.citations.some((citation) => citation.source_url && citation.page));
   console.log("PASS slow streamed generation (>7s) and clickable citation metadata");
 
@@ -81,7 +85,7 @@ try {
 
   // Invalid source numbers are never emitted; the answer is replaced with fallback.
   process.env.YITI_GEMINI_TIMEOUT_MS = "12000";
-  globalThis.fetch = async () => streamedResponse("This answer cites an unknown passage [99].", 40);
+  globalThis.fetch = async () => streamedResponse(JSON.stringify({ quotation_ids:['q9_1'], unsupported:false }), 40);
   response = await ask("What is the attendance requirement?");
   events = eventPayloads(await response.text());
   const invalidCitationFallback = events.find((item) => item.event === "fallback")?.data;

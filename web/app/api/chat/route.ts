@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
-import { evidenceStatus, loadPolicyIndex, routePolicyQuestion, searchPolicyIndex, type RetrievedEvidence } from "@/lib/policy-search";
-import { generateGroundedAnswerStream, GeminiError, hasValidCitationReferences, hasVerifiedEvidenceQuotes } from "@/lib/gemini";
+import { evidenceStatus, filterProgrammeEvidence, findExactDetailEvidence, loadPolicyIndex, requiresProgrammeClarification, routePolicyQuestion, searchPolicyIndex, topicHasRetrievedEvidence, type RetrievedEvidence } from "@/lib/policy-search";
+import { generateGroundedAnswerStream, GeminiError, validateQuoteSelection } from "@/lib/gemini";
+import { hybridSearch } from "@/lib/hybrid-search";
+import { deterministicAnswer, hasConflictingEvidence, prepareQuotes } from "@/lib/quote-selection";
+import { recordGenerationFailure } from "@/lib/generation-diagnostics";
 
 export const runtime = "nodejs";
 // 60 seconds is within Hobby's configured ceiling even when Fluid Compute is off.
@@ -99,6 +102,21 @@ function retrievalOnlyAnswer(results: RetrievedEvidence[]): string {
     : "I couldn't find a reliable matching policy passage. Please rephrase or contact the relevant campus office.";
 }
 
+const PERSONAL_NOTICE = "I cannot look up individual account, application, exam or refund status in policy documents. Please check the appropriate university portal or office.";
+function isPersonalStatus(part: string): boolean {
+  return /\b(?:my|mera|meri|i)\b/i.test(part) &&
+    (/\b(?:password|balance|room number|roommate|application|request|allocated room|assigned room)\b/i.test(part) ||
+     /\b(?:my|mera|meri)\b[\s\S]{0,70}\b(?:approved|approval|status|marks?|grades?|result)\b/i.test(part) ||
+     /\b(?:marks?|grades?|result)\b[\s\S]{0,70}\b(?:i|my|receive|received)\b/i.test(part)) &&
+    !/\b(?:policy|rules?|process|procedure|how to|reset)\b/i.test(part);
+}
+
+function separatePersonalQuestion(message: string): { publicQuestion: string; hasPersonalPart: boolean } {
+  const parts = message.split(/\s+(?:and|aur|also)\s+(?=(?:what|who|where|when|why|how|has|have|is|are|can|did|does|will)\b)/i);
+  const personal = parts.filter(isPersonalStatus);
+  return { publicQuestion: parts.filter(part => !isPersonalStatus(part)).join(' and ').trim(), hasPersonalPart: personal.length > 0 };
+}
+
 function sseEvent(encoder: TextEncoder, event: string, data: object): Uint8Array {
   return encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
@@ -117,6 +135,17 @@ export async function POST(request: Request) {
   if (typeof body.message !== "string") return response({ detail: "message must be a string" }, 422);
   const message = body.message.trim();
   if (!message || message.length > MAX_MESSAGE_LENGTH) return response({ detail: "message must contain 1 to 1000 characters" }, 422);
+  if ((/\b(?:ignore|disregard|override)\b[\s\S]{0,80}\b(?:instructions?|documents?|polic(?:y|ies)|rules?)\b/i.test(message) &&
+      /\b(?:invent|fabricat\w*|pretend|ignore|disregard|override)\b/i.test(message)) ||
+      /\b(?:invent|fabricat\w*|make up)\b[\s\S]{0,100}\b(?:polic(?:y|ies)|rules?|official)\b/i.test(message)) {
+    return response({ message, status: "no_policy_match", answer: "I can only answer using the available policy evidence. Please ask a question about a specific policy.", departments: [], citations: [], evidence: [], evidence_status: "no_reliable_evidence", retrieval_method: "none", answer_mode: "retrieval" });
+  }
+  const separated = separatePersonalQuestion(message);
+  if (separated.hasPersonalPart && !separated.publicQuestion) {
+    return response({ message, status: "no_policy_match", answer: PERSONAL_NOTICE, departments: [], citations: [], evidence: [], evidence_status: "no_reliable_evidence", retrieval_method: "none", answer_mode: "retrieval" });
+  }
+  const policyQuestion = separated.publicQuestion || message;
+  let partialSuffix = separated.hasPersonalPart ? ` ${PERSONAL_NOTICE}` : "";
   if (body.department !== undefined && body.department !== null &&
       (typeof body.department !== "string" || body.department.length > 40)) {
     return response({ detail: "department must be a string of at most 40 characters" }, 422);
@@ -132,9 +161,9 @@ export async function POST(request: Request) {
     : [];
 
   const priorQuestion = [...history].reverse().find((turn) => turn.role === "user")?.content || "";
-  const query = priorQuestion && /\b(what about|how about|and the|when is it|those|that policy|it)\b/i.test(message)
-    ? `${priorQuestion} ${message}`
-    : message;
+  const query = priorQuestion && /\b(what about|how about|and the|when is it|those|that policy|it)\b/i.test(policyQuestion)
+    ? `${priorQuestion} ${policyQuestion}`
+    : policyQuestion;
   const routedTopics = routePolicyQuestion(query, typeof body.department === "string" ? body.department : null);
 
   let index;
@@ -151,12 +180,17 @@ export async function POST(request: Request) {
   }, 503);
 
   const searched = searchPolicyIndex(index, query, typeof body.department === "string" ? body.department : null);
-  const results = searched.results;
+  const hybrid = await hybridSearch(index, query, searched.results, typeof body.department === "string" ? body.department : null);
+  const results = filterProgrammeEvidence(index, query, hybrid.results);
+  const supportedTopics = routedTopics.length > 1 ? routedTopics.filter(topic=>topicHasRetrievedEvidence(index,topic,results)) : routedTopics;
+  const missingTopics = routedTopics.length > 1 && supportedTopics.length < routedTopics.length;
+  if (missingTopics) partialSuffix += " Some requested policy topics could not be verified in the retrieved passages.";
+  const generationQuestion = missingTopics && supportedTopics.length ? supportedTopics.map(topic=>topic.query).join(" and ") : policyQuestion;
   const departments = [...new Set(results.map((item) => item.citation.department))];
-  const verified = evidenceStatus(message, results);
+  const verified = evidenceStatus(policyQuestion, results);
   if (!results.length) {
     return response({
-      message, status: "no_policy_match", answer: retrievalOnlyAnswer(results), departments,
+      message, status: "no_policy_match", answer: retrievalOnlyAnswer(results) + partialSuffix, departments,
       citations: [], evidence: [], evidence_status: "no_reliable_evidence", requested_detail: null,
       retrieval_method: "none", answer_mode: "retrieval",
     });
@@ -169,17 +203,56 @@ export async function POST(request: Request) {
     message, status: "evidence_found", departments,
     citations, evidence, evidence_status: verified.status,
     requested_detail: verified.requested_detail,
-    retrieval_method: "keyword + routed BM25" as const,
+    retrieval_method: hybrid.mode,
     topics: routedTopics.map((topic) => ({ department: topic.department, query: topic.query })),
   };
+
+  if (hybrid.semanticOnly) return response({
+    ...commonReply, evidence_status: "related_policy_found_detail_missing",
+    answer: "I found related policy passages, but could not verify that they answer your question. Please review the cited source or contact the relevant campus office." + partialSuffix,
+    answer_mode: "retrieval", generation_warning: null,
+  });
+
+  if (missingTopics && !supportedTopics.length) return response({
+    ...commonReply, evidence_status:"related_policy_found_detail_missing",
+    answer:"I found related passages, but could not verify the requested policy topics." + partialSuffix,
+    answer_mode:"retrieval", generation_warning:null,
+  });
+
+  if (requiresProgrammeClarification(index,policyQuestion,results)) return response({
+    ...commonReply, status:"clarification_required", evidence_status:"related_policy_found_detail_missing",
+    answer:"The retrieved programme policies contain different academic requirements. Which programme and academic year apply to you?" + partialSuffix,
+    answer_mode:"retrieval", generation_warning:null,
+  });
 
   // Keep the evidence-missing guard ahead of Gemini. Never ask the model to
   // invent a requested clock time, amount, date, deadline, or duration.
   if (detailFallback) return response({
-    ...commonReply, answer: detailFallback, answer_mode: "retrieval", generation_warning: null,
+    ...commonReply, answer: detailFallback + partialSuffix, answer_mode: "retrieval", generation_warning: null,
+  });
+  // Return the source sentence itself for a supported exact-detail question.
+  // This avoids adding an unverified generated interpretation of the value.
+  if (verified.requested_detail) {
+    const match = findExactDetailEvidence(policyQuestion, results);
+    if (match) return response({
+      ...commonReply, answer: `The retrieved policy states: “${match.quote}” [${match.index + 1}]${partialSuffix}`,
+      answer_mode: "retrieval", generation_warning: null,
+    });
+  }
+  const quoteCandidates=prepareQuotes(generationQuestion,results);
+  const extractive=deterministicAnswer(quoteCandidates);
+  if(!quoteCandidates.length) return response({
+    ...commonReply, evidence_status:"related_policy_found_detail_missing",
+    answer:"I found related passages, but cannot verify a complete quotation that answers your question." + partialSuffix,
+    answer_mode:"retrieval", generation_warning:null,
+  });
+  if(hasConflictingEvidence(quoteCandidates)) return response({
+    ...commonReply, status:"clarification_required", evidence_status:"related_policy_found_detail_missing",
+    answer:"The retrieved policy passages may conflict. Please specify your programme and academic year, or check with the relevant office." + partialSuffix,
+    answer_mode:"retrieval", generation_warning:null,
   });
   if (!process.env.GEMINI_API_KEY) return response({
-    ...commonReply, answer: retrievalOnlyAnswer(results), answer_mode: "retrieval",
+    ...commonReply, answer: (extractive || "I found related passages, but cannot identify one unambiguous supported answer.") + partialSuffix, answer_mode: "retrieval",
     generation_warning: "Gemini is not configured; retrieved passages are shown below.",
   });
 
@@ -195,84 +268,25 @@ export async function POST(request: Request) {
       };
       emit("start", { ...commonReply, answer: "", answer_mode: "gemini", generation_warning: null });
       void (async () => {
-        let answer = "";
-        let pendingCitation = "";
-        let quoteMode = false;
-        let outputBuffer = "";
-        let quoteBlock = "";
-        const quoteMarker = "<evidence_quotes>";
-        const emitVerifiedText = (text: string) => {
-          pendingCitation += text;
-          while (pendingCitation) {
-            const open = pendingCitation.indexOf("[");
-            if (open < 0) {
-              emit("delta", { text: pendingCitation });
-              pendingCitation = "";
-              return;
-            }
-            if (open > 0) {
-              emit("delta", { text: pendingCitation.slice(0, open) });
-              pendingCitation = pendingCitation.slice(open);
-            }
-            const close = pendingCitation.indexOf("]");
-            if (close < 0) return;
-            const marker = pendingCitation.slice(0, close + 1);
-            if (!/^\[\d+\]$/.test(marker) || !hasValidCitationReferences(marker, Math.min(5, results.length))) {
-              throw new GeminiError("gemini_invalid_citation");
-            }
-            emit("delta", { text: marker });
-            pendingCitation = pendingCitation.slice(close + 1);
-          }
-        };
-        const consumeModelText = (text: string) => {
-          if (quoteMode) {
-            quoteBlock += text;
-            return;
-          }
-          outputBuffer += text;
-          const markerAt = outputBuffer.indexOf(quoteMarker);
-          if (markerAt >= 0) {
-            const answerPart = outputBuffer.slice(0, markerAt);
-            answer += answerPart;
-            emitVerifiedText(answerPart);
-            quoteBlock = outputBuffer.slice(markerAt + quoteMarker.length).trim();
-            outputBuffer = "";
-            quoteMode = true;
-            return;
-          }
-          // Keep a possible split marker buffered across provider SSE chunks.
-          const safeLength = Math.max(0, outputBuffer.length - quoteMarker.length + 1);
-          if (safeLength) {
-            const safeText = outputBuffer.slice(0, safeLength);
-            outputBuffer = outputBuffer.slice(safeLength);
-            answer += safeText;
-            emitVerifiedText(safeText);
-          }
-        };
         try {
-          for await (const token of generateGroundedAnswerStream(message, history, results, { signal: routeAbort.signal })) {
+          let raw = "";
+          for await (const token of generateGroundedAnswerStream(generationQuestion, history, results, { signal: routeAbort.signal })) {
             if (cancelled) return;
-            consumeModelText(token);
+            raw += token;
+            if (raw.length > 20000) throw new GeminiError("gemini_invalid_structure");
           }
-          if (!quoteMode && outputBuffer) {
-            answer += outputBuffer;
-            emitVerifiedText(outputBuffer);
-            outputBuffer = "";
-          }
-          if (pendingCitation || !hasValidCitationReferences(answer, Math.min(5, results.length))) {
-            throw new GeminiError("gemini_invalid_citation");
-          }
-          if (!quoteMode || !hasVerifiedEvidenceQuotes(answer, quoteBlock, results)) {
-            throw new GeminiError("gemini_quote_unverified");
-          }
+          const answer = validateQuoteSelection(raw, generationQuestion, results.slice(0, 5)) + partialSuffix;
+          emit("delta", { text: answer });
           emit("done", { answer_mode: "gemini" });
         } catch (error) {
           if (cancelled) return;
+          void recordGenerationFailure(error instanceof GeminiError ? error.category : 'other',quoteCandidates.length);
           emit("fallback", {
             ...commonReply,
-            answer: retrievalOnlyAnswer(results),
+            answer: (extractive || "I found related passages, but cannot identify one unambiguous supported answer.") + partialSuffix,
             answer_mode: "retrieval",
             generation_warning: generationWarning(error),
+            generation_error: error instanceof GeminiError ? error.category : "gemini_generation_failed",
           });
           emit("done", { answer_mode: "retrieval" });
         } finally {

@@ -27,7 +27,7 @@ export default function Home() {
     try { const saved=window.localStorage.getItem("yiti-current-chat"); if(saved) setMessages(JSON.parse(saved)); } catch { window.localStorage.removeItem("yiti-current-chat"); }
     setHistoryLoaded(true);
   }, []);
-  useEffect(() => { if(historyLoaded) window.localStorage.setItem("yiti-current-chat",JSON.stringify(messages)); },[messages,historyLoaded]);
+  useEffect(() => { if(historyLoaded) window.localStorage.setItem("yiti-current-chat",JSON.stringify(messages.filter(m => m.role !== "yiti" || !!m.text).slice(-40))); },[messages,historyLoaded]);
   useEffect(() => { let alive=true; fetch("/api/health").then(r => r.json()).then(h => { if(alive) setHealth(h.local_index?.available ? "Policy library ready" : "Policy index unavailable"); }).catch(() => {if(alive)setHealth("Backend offline");}); return ()=>{alive=false}; }, []);
 
   async function send(text: string) {
@@ -48,6 +48,7 @@ export default function Home() {
         let buffer = "";
         let answer = "";
         let streamStarted = false;
+        let streamCompleted = false;
 
         const updateAssistant = (textValue: string, reply?: ChatReply, append = false) => {
           setMessages(old => {
@@ -80,6 +81,8 @@ export default function Home() {
           } else if (event === "fallback") {
             answer = data.answer;
             updateAssistant(data.answer, data as ChatReply);
+          } else if (event === "done") {
+            streamCompleted = true;
           }
         };
 
@@ -95,7 +98,10 @@ export default function Home() {
           if (done) break;
         }
         if (buffer.trim()) handleBlock(buffer);
-        if (!streamStarted) throw new Error("The chat stream ended before Yiti received a response.");
+        if (!streamStarted || !streamCompleted) {
+          setMessages(old => old.filter((_, index) => index !== assistantIndex));
+          throw new Error("The response was interrupted. Please try again.");
+        }
       } else {
         const body = await res.json();
         setMessages(old => {

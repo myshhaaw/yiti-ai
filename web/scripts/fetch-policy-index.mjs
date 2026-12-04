@@ -16,7 +16,8 @@ function verify(buffer) {
   if (expectedHash && actualHash !== expectedHash) throw new Error("Policy artifact checksum mismatch.");
   const metadata = JSON.parse(gunzipSync(buffer).toString("utf8"));
   if (metadata.schema_version !== 1 || metadata.retrieval !== "bm25" ||
-      metadata.document_count !== 24 || metadata.chunk_count !== 1160 || metadata.records?.length !== 1160) {
+      metadata.document_count !== 24 || !Number.isSafeInteger(metadata.chunk_count) || metadata.chunk_count < 1 ||
+      metadata.chunk_count > 10000 || metadata.records?.length !== metadata.chunk_count) {
     throw new Error("Policy artifact counts or schema do not match the reviewed index.");
   }
   return actualHash;
@@ -53,14 +54,20 @@ const headers = {
 };
 
 async function githubFetch(url, accept = headers.Accept) {
-  try {
-    return await fetch(url, {
-      headers: { ...headers, Accept: accept },
-      cache: "no-store",
-    });
-  } catch {
-    throw new Error("GitHub API request failed due to network connectivity; check the build network and retry.");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url, {
+        headers: { ...headers, Accept: accept },
+        cache: "no-store",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (attempt === 0 && response.status >= 500) continue;
+      return response;
+    } catch {
+      if (attempt === 1) throw new Error("GitHub API request failed due to network connectivity or timeout; check the build network and retry.");
+    }
   }
+  throw new Error("GitHub API request failed.");
 }
 
 function repositoryAccessError(status) {

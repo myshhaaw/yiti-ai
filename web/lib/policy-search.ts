@@ -16,7 +16,7 @@ export type PolicyRecord = {
   content: string;
 };
 
-type PolicyIndex = {
+export type PolicyIndex = {
   schema_version: number;
   retrieval: "bm25";
   document_count: number;
@@ -43,7 +43,7 @@ export type RetrievedEvidence = {
   citation: PolicyCitation;
   term_coverage: number;
   matched_terms: string[];
-  retrieval_source: "keyword";
+  retrieval_source: "keyword" | "semantic";
   score: number;
 };
 
@@ -62,6 +62,13 @@ const STOP_WORDS = new Set([
   "look", "search", "give", "provide", "need", "want", "about", "kya", "hai", "hain", "ka", "ki", "ke",
   "ko", "mein", "me", "mujhe", "mera", "meri", "kaise", "kese", "karu", "kare", "karna", "kab", "tak",
   "kaha", "kahan",
+  "happens", "happen", "allowed", "allow", "permitted", "need", "bring", "keep", "using", "use",
+  "student", "students", "resident", "residents", "someone", "anyone", "should", "must", "may",
+  "according", "required", "require", "requirements", "rule", "rules", "regarding", "university",
+  "who", "whose", "into", "outside", "inside", "room", "rooms", "hostel", "campus", "personal",
+  "chahiye", "chahiyeh", "batao", "batana", "kisko", "problem", "kya", "kaise", "hota", "hai",
+  "new", "another", "other", "needed", "liye", "nikalne", "sakta", "sakti", "mere",
+  "am", "have", "has", "had", "been", "did",
 ]);
 
 const BROAD_TERMS = new Set([
@@ -70,6 +77,8 @@ const BROAD_TERMS = new Set([
 ]);
 
 const QUERY_NORMALIZATIONS: Array<[RegExp, string]> = [
+  [/\b(?:dikkat|pareshani|problem)\b/gi, "difficulty"],
+  [/\b(?:batana|batao|reporting)\b/gi, "refer"],
   [/\bwi[\s-]?fi\b/gi, "wifi"],
   [/\bconnect(?:ing)?\s+(?:to\s+)?(?:the\s+)?(?:campus\s+)?internet\b/gi, "wifi connection"],
   [/\bin[\s-]+time\b/gi, "curfew"],
@@ -89,6 +98,8 @@ const TERM_ALIASES: Record<string, string[]> = {
   refund: ["reimbursement", "return of fees"],
   reimbursement: ["refund", "fee return"],
   scholarship: ["fellowship", "financial aid"],
+  renewal: ["continuation", "renew", "continued"],
+  requirements: ["requirement", "eligibility", "criteria"],
   wifi: ["wi-fi", "wireless", "internet connection"],
   internet: ["wifi", "wi-fi", "wireless"],
   grievance: ["complaint", "complaints"],
@@ -97,6 +108,22 @@ const TERM_ALIASES: Record<string, string[]> = {
   bus: ["transport", "shuttle"],
   shuttle: ["transport", "bus"],
   wireless: ["wifi", "wi-fi", "internet"],
+  identification: ["id", "identity"], entering: ["enter", "entry"], leaving: ["leave", "exit"],
+  interfere: ["fiddling", "tampering"], electrical: ["electric", "electricity"], connections: ["connection"],
+  paint: ["painting", "sketching"], pictures: ["painting", "sketching"], walls: ["wall"],
+  cleaning: ["cleaned", "housekeeping"], arranged: ["schedule", "scheduled"],
+  firearm: ["firearms", "fire-arms", "weapon"], licensed: ["license", "licence"],
+  heater: ["heaters", "appliances"], pet: ["pets"], repeatedly: ["repeated"], returns: ["returning", "return"],
+  difficulty: ["difficulties", "problem", "problems"], refer: ["report", "refer", "referred"],
+  allots: ["allot", "allotted", "allocate", "allocated"], allotted: ["allocated", "allot", "allotment"],
+  changing: ["change", "changed"], change: ["changing", "changed"], permission: ["permitted", "permit"],
+  move: ["removed", "remove", "moving"], overnight: ["night"], music: ["musical"],
+  shelter: ["shelters", "sheltering"], parent: ["parents"], parents: ["parent", "visitors"],
+  alcohol: ["liquor"], smoking: ["smoke"], furniture: ["furniture"],
+  enter: ["entry", "inside"], studying: ["study"], study: ["studying"],
+  firearms: ["firearm", "fire-arms", "weapon"], appliances: ["appliance", "electrical", "heater"],
+  evacuation: ["evacuation"], medical: ["medical"],
+  structure: ["fees", "charges"], charge: ["charges"], calculate: ["charged", "distance"],
   return: ["curfew", "in-time", "stipulated time", "night return"],
   "kab": ["return time", "curfew"],
   "wapas": ["return", "refund"],
@@ -181,19 +208,20 @@ export function routePolicyQuestion(query: string, selectedDepartment?: string |
   if (clauses.length > 1) {
     const routed: RoutedPolicyTopic[] = [];
     let inheritedDepartment: string | null = null;
+    const overallDepartments = identifyDepartments(normalized);
+    const singleDepartment = overallDepartments.length === 1 ? overallDepartments[0] : null;
     for (const clause of clauses) {
       const found = identifyDepartments(clause);
       if (found.length) {
         inheritedDepartment = found[0];
         routed.push(...found.map((department) => ({ query: clause, department })));
-      } else if (inheritedDepartment) {
+      } else if (inheritedDepartment || singleDepartment) {
         // Carry the preceding topic's office through follow-up clauses such as
         // "hostel rules and what happens if I return late".
-        routed.push({ query: clause, department: inheritedDepartment });
+        routed.push({ query: clause, department: inheritedDepartment || singleDepartment });
       }
     }
-    const distinctDepartments = new Set(routed.map((topic) => topic.department));
-    if (routed.length > 1 && distinctDepartments.size > 1) return routed;
+    if (routed.length > 1) return routed;
   }
 
   const departments = identifyDepartments(normalized);
@@ -259,7 +287,7 @@ function rankTopic(index: PolicyIndex, query: string, department: string | null,
     const record = item.record;
     const label = record.title + (record.page ? `, p. ${record.page}` : record.heading ? ` — ${record.heading}` : "");
     candidates.push({
-      evidence: record.content.slice(0, 1200),
+      evidence: record.content.slice(0, 3000),
       citation: {
         title: record.title,
         source_url: record.source_url || null,
@@ -308,6 +336,71 @@ export function searchPolicyIndex(index: PolicyIndex, query: string, department?
   return { index, topics: topics.map((topic) => topic.query), results };
 }
 
+// Candidate admission uses the same lexical subject coverage and department
+// routing as BM25, without discarding eligible passages beyond the top eight.
+export function eligiblePolicyEvidence(index: PolicyIndex, query: string, department?: string | null): RetrievedEvidence[] {
+  const merged = new Map<string, RetrievedEvidence>();
+  for (const topic of routePolicyQuestion(query, department)) {
+    const scoped = rankTopic(index, topic.query, topic.department, index.records.length);
+    const global = topic.department ? rankTopic(index, topic.query, null, index.records.length) : [];
+    for (const item of [...scoped, ...global]) {
+      const key = `${item.citation.document_id}:${item.citation.chunk_id}`;
+      if (!merged.has(key)) merged.set(key, item);
+    }
+  }
+  return [...merged.values()];
+}
+
+/** A retrieval relevance check, not proof that a passage answers the topic. */
+export function topicHasRetrievedEvidence(index: PolicyIndex, topic: RoutedPolicyTopic, results: RetrievedEvidence[]): boolean {
+  const eligible = rankTopic(index, topic.query, topic.department, index.records.length);
+  const keys = new Set(eligible.map(item=>`${item.citation.document_id}:${item.citation.chunk_id}`));
+  return results.some(item=>keys.has(`${item.citation.document_id}:${item.citation.chunk_id}`));
+}
+
+// A blank programme field is unknown, not proof of university-wide scope.
+// Only exclude a clearly conflicting, explicitly tagged programme.
+export function filterProgrammeEvidence(index: PolicyIndex, query: string, results: RetrievedEvidence[]): RetrievedEvidence[] {
+  const patterns: Array<[RegExp, string[]]> = [
+    [/\b(?:b\.?\s*tech|bachelor of technology)\b/i, ['BTECH', 'SCSET']],
+    [/\b(?:m\.?\s*tech|master of technology)\b/i, ['MTECH', 'SCSET', 'MASTERS PROG']],
+    [/\b(?:bba\s*llb|bba\s*ll\.b)\b/i, ['BBALLB']],
+    [/\bmba\b/i, ['MBA', 'MASTERS PROG']],
+    [/\bbajmc\b/i, ['BAJMC']],
+    [/\bbba\b(?!\s*ll)/i, ['BBA']],
+  ];
+  const requested = patterns.find(([pattern]) => pattern.test(query));
+  if (!requested) return results;
+  const records = new Map(index.records.map(record => [record.chunk_id, record]));
+  return results.filter(item => {
+    const course = (records.get(item.citation.chunk_id)?.course || '').replace(/[^a-z0-9 ]/gi, '').trim().toUpperCase();
+    return !course || requested[1].includes(course);
+  });
+}
+
+export function requiresProgrammeClarification(index: PolicyIndex, query: string, results: RetrievedEvidence[]): boolean {
+  if (!/\b(?:attendance|exam(?:ination)?|eligib(?:le|ility)|cgpa|credit)\b/i.test(query) ||
+      /\b(?:b\.?\s*tech|m\.?\s*tech|bba|mba|bajmc|llb)\b/i.test(query)) return false;
+  const records = new Map(index.records.map(record=>[record.chunk_id,record]));
+  const values = new Map<string, Set<string>>();
+  for (const result of results) {
+    const course = records.get(result.citation.chunk_id)?.course;
+    if (!course) continue;
+    // Narrow to sentences that actually discuss the requested academic subject.
+    for (const sentence of result.evidence.split(/(?<=[.!?])\s+|\n+/)) {
+      if (!/\b(?:attendance|exam(?:ination)?|eligib(?:le|ility)|cgpa|credit)\b/i.test(sentence)) continue;
+      for (const number of sentence.match(/\b\d+(?:\.\d+)?\s*(?:%|\b(?:percent(?:age)?|cgpa|credits?)\b)/gi) || []) {
+        const key=number.toLowerCase().replace(/\s+/g,'');
+        if (!values.has(course)) values.set(course,new Set());
+        values.get(course)!.add(key);
+      }
+    }
+  }
+  if (values.size<2) return false;
+  const distinct = new Set([...values.values()].flatMap(set=>[...set]));
+  return distinct.size>1;
+}
+
 export async function loadPolicyIndex(): Promise<PolicyIndex | null> {
   if (cachedIndex) return cachedIndex;
   const indexPath = process.env.YITI_POLICY_INDEX_PATH || path.join(process.cwd(), ".data", "policy-index.json.gz");
@@ -315,9 +408,29 @@ export async function loadPolicyIndex(): Promise<PolicyIndex | null> {
     const compressed = await readFile(indexPath);
     const parsed = JSON.parse(gunzipSync(compressed).toString("utf8")) as PolicyIndex;
     if (parsed.schema_version !== 1 || parsed.retrieval !== "bm25" ||
-        parsed.document_count !== 24 || parsed.chunk_count !== 1160 || parsed.records.length !== 1160) {
+        parsed.document_count !== 24 || !Number.isSafeInteger(parsed.chunk_count) ||
+        parsed.chunk_count < 1 || parsed.chunk_count > 10000 || parsed.records.length !== parsed.chunk_count) {
       throw new Error("policy_index_metadata_invalid");
     }
+    const chunkIds = new Set<number>();
+    const documentIds = new Set<string>();
+    for (const record of parsed.records) {
+      if (!Number.isSafeInteger(record.chunk_id) || chunkIds.has(record.chunk_id) ||
+          typeof record.document_id !== "string" || !record.document_id ||
+          typeof record.title !== "string" || !record.title ||
+          typeof record.department !== "string" || !record.department ||
+          typeof record.content !== "string" || !record.content || record.content.length > 3000 ||
+          (record.page !== null && (!Number.isInteger(record.page) || record.page < 1))) {
+        throw new Error("policy_index_record_invalid");
+      }
+      if (record.source_url) {
+        const url = new URL(record.source_url);
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error("policy_index_url_invalid");
+      }
+      chunkIds.add(record.chunk_id);
+      documentIds.add(record.document_id);
+    }
+    if (documentIds.size !== parsed.document_count) throw new Error("policy_index_documents_invalid");
     cachedIndex = parsed;
     return parsed;
   } catch (error) {
@@ -337,8 +450,38 @@ export function evidenceStatus(query: string, results: RetrievedEvidence[]): { s
   if (!results.length) return { status: "no_reliable_evidence", requested_detail: null };
   const detail = requestedDetail(query);
   if (!detail) return { status: "relevant_document_found", requested_detail: null };
-  if (results.some((item) => detail.pattern.test(item.evidence))) {
+  if (findExactDetailEvidence(query, results)) {
     return { status: "exact_answer_supported", requested_detail: detail.name };
   }
   return { status: "related_policy_found_detail_missing", requested_detail: detail.name };
+}
+
+// Conservative extractive check: the requested subject and value must occur
+// together in one sentence, in the routed department. This is not entailment.
+export function findExactDetailEvidence(query: string, results: RetrievedEvidence[]): { quote: string; index: number } | null {
+  const detail = requestedDetail(query);
+  if (!detail) return null;
+  const topics = routePolicyQuestion(query);
+  if (topics.length !== 1 || !topics[0].department) return null;
+  const subjects = queryTerms(query).filter((term) => !BROAD_TERMS.has(term) &&
+    !["what", "much", "many", "long", "deadline", "date", "amount", "cost", "price"].includes(term));
+  if (!subjects.length) return null;
+  const matches: Array<{ quote: string; index: number; value: string }> = [];
+  results.forEach((item, index) => {
+    if (!departmentFamily(topics[0].department).includes(item.citation.department)) return;
+    for (const sentence of item.evidence.split(/(?<=[.!?])\s+|\n+/)) {
+      const words = new Set(tokens(sentence));
+      if (!subjects.every((subject) => expandTerm(subject).some((term) => words.has(term)))) continue;
+      const value = sentence.match(detail.pattern)?.[0];
+      if (!value || /\b(?:not|no|unless|except|however|but|although|while|whereas|and|or)\b|[;,]/i.test(sentence)) continue;
+      const valueOffset = sentence.indexOf(value);
+      const subjectOffsets = subjects.map((subject) => expandTerm(subject).map((term) => sentence.toLowerCase().indexOf(term)).filter((offset) => offset >= 0));
+      if (subjectOffsets.some((offsets) => !offsets.some((offset) => offset < valueOffset && valueOffset - offset < 60))) continue;
+      const beforeValue = sentence.slice(0, valueOffset);
+      if (!/\b(?:is|are|at|of|by|within|before|until|equals?|amounts?\s+to)\s*$/i.test(beforeValue)) continue;
+      matches.push({ quote: sentence.trim(), index, value: value.toLowerCase() });
+    }
+  });
+  if (!matches.length || new Set(matches.map((match) => match.value)).size !== 1) return null;
+  return matches[0];
 }
