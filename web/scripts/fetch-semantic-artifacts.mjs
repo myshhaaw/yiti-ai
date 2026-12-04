@@ -26,7 +26,7 @@ const parts=[];
 for(const [name,expected] of Object.entries(pinned)){
   const response=await get(`${base}/contents/semantic/${name}?ref=main`,'application/vnd.github.raw+json');
   const declared=Number(response.headers.get('content-length')||0);
-  if(declared>65_000_000) throw Error('Semantic artifact exceeds allowed size.');
+  if(declared>100_000_000) throw Error('Semantic artifact exceeds allowed size.');
   const bytes=Buffer.from(await response.arrayBuffer());
   if(bytes.length>65_000_000 || createHash('sha256').update(bytes).digest('hex')!==expected) throw Error(`Semantic artifact ${name} failed verification.`);
   if(name.startsWith('model.part')) parts.push(bytes);
