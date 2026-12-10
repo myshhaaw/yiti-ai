@@ -1,5 +1,13 @@
 # Yiti AI
 
+## Project evidence
+
+- [Architecture and evaluation](docs/architecture.md)
+- [Current and historical prompts](prompts/README.md)
+- [Public demonstration questions](evaluation/public-smoke-questions.json)
+
+After a successful `web/` production build with the private index available, run `node scripts/check-public-smoke.cjs` from `web/` for three offline refusal checks. The question set is a demonstration aid, not a human-reviewed evaluation benchmark. Do not commit policy passages, the private index, vectors, model artifacts or credentials.
+
 Yiti AI is a campus-policy assistant. The intended production application is `web/`: a Next.js interface and server-side chat route using a private local BM25 policy index and Gemini. The local unified artifact currently contains 24 documents and 1,370 chunks. Citations link to source documents when URLs are available. Gemini output is validated against retrieved source identifiers and exact source sentences; this does not independently establish policy currency or answer entailment.
 
 From `web/`, run `npm ci`, provision the private artifact, then `npm run build` and `npm run start`. The server requires `GEMINI_API_KEY` for generated answers; the private build requires `YITI_POLICY_ARTIFACT_REPO`, `YITI_POLICY_ARTIFACT_TOKEN` and `YITI_POLICY_INDEX_SHA256`. See `DEPLOYMENT.md` and the workspace's `FINAL_VALIDATION.md` for setup, review and exact upload commands. Never commit keys or the private index.
