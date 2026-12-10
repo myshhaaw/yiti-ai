@@ -5,8 +5,11 @@
 - [Architecture and evaluation](docs/architecture.md)
 - [Current and historical prompts](prompts/README.md)
 - [Public demonstration questions](evaluation/public-smoke-questions.json)
+- [Source-referenced C1 regression cases](evaluation/c1-test-cases.json)
 
 After a successful `web/` production build with the private index available, run `node scripts/check-public-smoke.cjs` from `web/` for three offline refusal checks. The question set is a demonstration aid, not a human-reviewed evaluation benchmark. Do not commit policy passages, the private index, vectors, model artifacts or credentials.
+
+Run `npm run test:c1` from `web/` to exercise six source-referenced cases against the built chat route and local index. Gemini is mocked and no network requests are made; this is a regression check, not a live-model accuracy score or an independently reviewed held-out evaluation.
 
 Yiti AI is a campus-policy assistant. The intended production application is `web/`: a Next.js interface and server-side chat route using a private local BM25 policy index and Gemini. The local unified artifact currently contains 24 documents and 1,370 chunks. Citations link to source documents when URLs are available. Gemini output is validated against retrieved source identifiers and exact source sentences; this does not independently establish policy currency or answer entailment.
 

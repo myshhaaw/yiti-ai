@@ -10,7 +10,8 @@ export async function GET() {
     return NextResponse.json({
       status: index ? "ok" : "degraded",
       local_index: { available: Boolean(index), documents: index?.document_count ?? 0, chunks: index?.chunk_count ?? 0 },
-      semantic_index: { available: false },
+      // This lightweight endpoint does not load the model or probe inference.
+      semantic_index: { available: null, configured: process.env.YITI_RETRIEVAL_MODE === "hybrid", status: "not_checked" },
       gemini_configured: Boolean(process.env.GEMINI_API_KEY),
       provider_status: process.env.GEMINI_API_KEY ? "configured_unverified" : "not_configured",
     }, { headers: { "Cache-Control": "no-store" } });

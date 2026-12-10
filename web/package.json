@@ -6,7 +6,8 @@
     "prebuild": "node scripts/fetch-policy-index.mjs && node scripts/fetch-semantic-artifacts.mjs",
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test:c1": "node scripts/check-c1-cases.cjs"
   },
   "dependencies": {
     "@huggingface/tokenizers": "^0.2.0",
