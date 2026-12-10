@@ -6,6 +6,9 @@
 - [Current and historical prompts](prompts/README.md)
 - [Public demonstration questions](evaluation/public-smoke-questions.json)
 - [Source-referenced C1 regression cases](evaluation/c1-test-cases.json)
+- [Test data and how to run it](test-data/README.md)
+- [Teacher review guide](review/README.md)
+- [Change log](CHANGELOG.md)
 
 After a successful `web/` production build with the private index available, run `node scripts/check-public-smoke.cjs` from `web/` for three offline refusal checks. The question set is a demonstration aid, not a human-reviewed evaluation benchmark. Do not commit policy passages, the private index, vectors, model artifacts or credentials.
 

@@ -1,0 +1,7 @@
+{
+  "description": "Public test-data index; paths are relative to the repository root.",
+  "datasets": [
+    {"path": "evaluation/public-smoke-questions.json", "cases": 6, "automated_refusal_cases": 3},
+    {"path": "evaluation/c1-test-cases.json", "cases": 6, "status": "provisional_not_independently_reviewed"}
+  ]
+}
